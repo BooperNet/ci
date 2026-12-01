@@ -1,0 +1,76 @@
+# Installs, audits and tests a Node project. See README.md before changing
+# anything here.
+name: node
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: Node image, pinned by digest.
+        type: string
+        required: true
+      directory:
+        description: Where package.json is.
+        type: string
+        default: .
+      script:
+        description: Shell commands to run after the install, without network access.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  node:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The PR's exact commit: see container.yml.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      # Code from the PR only runs in containers, never on the runner itself.
+      - name: Check the inputs
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIRECTORY: ${{ inputs.directory }}
+        run: |
+          [[ "$IMAGE" =~ ^[a-z0-9][a-z0-9./_:-]*@sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::Pin the image by digest"
+            exit 1
+          }
+          [[ "$DIRECTORY" =~ ^[A-Za-z0-9._/-]+$ && "$DIRECTORY" != *..* && "$DIRECTORY" != /* ]] || {
+            echo "::error::Invalid directory"
+            exit 1
+          }
+
+      # Packages' install scripts don't run. This step needs the network.
+      - name: Install and audit
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIRECTORY: ${{ inputs.directory }}
+        run: |
+          podman volume create ci-work
+          podman run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 1024 --memory 4g \
+            -v "$PWD:/src:ro" -v ci-work:/work -e HOME=/tmp -e CI=true -e DIRECTORY \
+            "$IMAGE" sh -euc '
+              cp -R /src/. /work/
+              cd "/work/$DIRECTORY"
+              npm ci --ignore-scripts
+              npm audit --omit=dev --audit-level=high'
+
+      - name: Run the checks without network access
+        env:
+          IMAGE: ${{ inputs.image }}
+          DIRECTORY: ${{ inputs.directory }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          podman run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 1024 --memory 4g \
+            -v ci-work:/work -e HOME=/tmp -e CI=true -e DIRECTORY -e SCRIPT \
+            "$IMAGE" sh -euc 'cd "/work/$DIRECTORY"; sh -euc "$SCRIPT"'
