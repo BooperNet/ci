@@ -1,0 +1,109 @@
+# Builds a repository's container, runs its tests in it, and checks that it
+# starts. See README.md before changing anything here.
+name: container
+
+on:
+  workflow_call:
+    inputs:
+      port:
+        description: Port the service listens on in the container.
+        type: number
+        required: true
+      health-path:
+        description: Path that must answer 200 once the service is up.
+        type: string
+        required: true
+      test-command:
+        description: >-
+          Shell command that runs the tests inside the built image, with the
+          repository mounted read-only as the working directory.
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # The exact commit of the PR, not GitHub's merge with the base branch.
+      # The ruleset requires PRs to include the latest main, so this is what
+      # gets merged. A check on a merge with some other base would still count
+      # after the PR is pointed at main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      # From here on, code from the PR only runs in containers. On the runner
+      # itself, it could change what later steps do.
+      - name: Build
+        run: podman build --pull=newer -t ci-image -f Containerfile .
+
+      - name: Runs as a non-root user
+        run: |
+          user=$(podman image inspect ci-image --format '{{.Config.User}}')
+          echo "User: ${user:-(not set)}"
+          [[ "$user" =~ ^[1-9][0-9]*(:[1-9][0-9]*)?$ ]] || {
+            echo "::error::Set a numeric, non-root USER in the Containerfile"
+            exit 1
+          }
+
+      - name: Test
+        env:
+          TEST_COMMAND: ${{ inputs.test-command }}
+        run: |
+          podman run --rm --network none --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 512 --memory 1g \
+            -v "$PWD:/src:ro" -w /src --entrypoint /bin/sh \
+            ci-image -c "$TEST_COMMAND"
+
+      - name: Start and check health
+        env:
+          PORT: ${{ inputs.port }}
+          HEALTH_PATH: ${{ inputs.health-path }}
+        run: |
+          [[ "$PORT" =~ ^[0-9]+$ && "$HEALTH_PATH" =~ ^/[A-Za-z0-9/_.-]*$ ]] || {
+            echo "::error::Invalid port or health-path"
+            exit 1
+          }
+          podman run -d --name ci-app --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --pids-limit 512 --memory 1g \
+            -p "127.0.0.1:18080:$PORT" ci-image
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' \
+              "http://127.0.0.1:18080$HEALTH_PATH" || true)
+            if [ "$code" = 200 ] &&
+               [ "$(podman inspect ci-app --format '{{.State.Running}}')" = true ]; then
+              echo "Healthy"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::$HEALTH_PATH didn't answer 200 within 30 tries (last: $code)"
+          # Its output can't give the runner commands.
+          token=$(uuidgen)
+          echo "::stop-commands::$token"
+          podman logs --tail 50 ci-app 2>&1 || true
+          echo "::$token::"
+          exit 1
+
+  # The only check that rulesets require. GitHub counts a skipped job as
+  # passing, so this one always runs, and needs every other job to succeed.
+  result:
+    if: always()
+    needs: [container]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'length > 0 and all(.[]; . == "success")' <<<"$RESULTS"
